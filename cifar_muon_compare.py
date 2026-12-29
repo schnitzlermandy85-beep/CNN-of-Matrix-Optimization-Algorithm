@@ -23,19 +23,20 @@ import platform
 import random
 import time
 from dataclasses import dataclass
+from itertools import islice
+from typing import Optional
 from pathlib import Path
 
 os.environ.setdefault("MPLCONFIGDIR", str(Path(".matplotlib_cache").resolve()))
 os.environ.setdefault("XDG_CACHE_HOME", str(Path(".cache").resolve()))
 
-import matplotlib.pyplot as plt
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torchvision
 import torchvision.transforms as transforms
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 
 
 CIFAR10_MEAN = (0.4914, 0.4822, 0.4465)
@@ -49,7 +50,7 @@ def set_seed(seed):
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
-    torch.backends.cudnn.benchmark = True
+
 
 
 def sync_device(device):
@@ -136,18 +137,6 @@ class CIFARResNet(nn.Module):
 
 def count_parameters(model):
     return sum(p.numel() for p in model.parameters() if p.requires_grad)
-
-
-def split_decay_params(model):
-    decay, no_decay = [], []
-    for name, param in model.named_parameters():
-        if not param.requires_grad:
-            continue
-        if param.ndim >= 2 and not name.endswith(".bias"):
-            decay.append(param)
-        else:
-            no_decay.append(param)
-    return decay, no_decay
 
 
 class ManualSGD:
@@ -382,6 +371,13 @@ def get_transforms(dataset, aug='auto', fake_data=False):
                 transforms.Normalize(mean, std),
             ]
         )
+    elif aug == "basic":
+        train_transform = transforms.Compose([
+            transforms.RandomCrop(32, padding=4),
+            transforms.RandomHorizontalFlip(),
+            transforms.ToTensor(),
+            transforms.Normalize(mean, std),
+        ])
     elif aug == "strong":
         train_transform = transforms.Compose(
             [
@@ -405,61 +401,54 @@ def get_transforms(dataset, aug='auto', fake_data=False):
     return train_transform, test_transform
 
 
-def load_data(dataset, batch_size, data_dir, num_workers, fake_data=False, aug='auto'):
-    if dataset == "cifar10":
-        dataset_cls = torchvision.datasets.CIFAR10
-        num_classes = 10
-    elif dataset == "cifar100":
-        dataset_cls = torchvision.datasets.CIFAR100
-        num_classes = 100
-    else:
-        raise ValueError(f"Unsupported dataset: {dataset}")
-
-    train_transform, test_transform = get_transforms(dataset, aug=aug, fake_data=fake_data)
+def load_data(dataset, data_dir, fake_data=False, aug="auto"):
+    dataset_cls, num_classes = {
+        "cifar10": (torchvision.datasets.CIFAR10, 10),
+        "cifar100": (torchvision.datasets.CIFAR100, 100),
+    }[dataset]
+    train_transform, eval_transform = get_transforms(dataset, aug=aug, fake_data=fake_data)
     if fake_data:
         train_set = torchvision.datasets.FakeData(
-            size=512,
-            image_size=(3, 32, 32),
-            num_classes=num_classes,
+            size=512, image_size=(3, 32, 32), num_classes=num_classes,
             transform=train_transform,
         )
         test_set = torchvision.datasets.FakeData(
-            size=128,
-            image_size=(3, 32, 32),
-            num_classes=num_classes,
-            transform=test_transform,
+            size=128, image_size=(3, 32, 32), num_classes=num_classes,
+            transform=eval_transform, random_offset=len(train_set),
         )
     else:
-        train_set = dataset_cls(
-            root=data_dir, train=True, download=True, transform=train_transform
-        )
-        test_set = dataset_cls(
-            root=data_dir, train=False, download=True, transform=test_transform
+        train_set = dataset_cls(root=data_dir, train=True, download=True, transform=train_transform)
+        test_set = dataset_cls(root=data_dir, train=False, download=True, transform=eval_transform)
+    # Share the image arrays, never the stochastic transform.
+    val_set = copy.copy(train_set)
+    val_set.transform = eval_transform
+    return train_set, val_set, test_set, num_classes
+
+
+def make_loaders(data, args, seed, device):
+    train_set, val_set, test_set, _ = data
+    n_val = round(len(train_set) * args.val_fraction)
+    if not 0 < n_val < len(train_set):
+        raise ValueError("--val-fraction must leave at least one training and one validation sample")
+    order = torch.randperm(len(train_set), generator=torch.Generator().manual_seed(seed)).tolist()
+    train_set = Subset(train_set, order[n_val:])
+    val_set = Subset(val_set, order[:n_val])
+
+    def loader(ds, shuffle=False):
+        return DataLoader(
+            ds, batch_size=args.batch_size, shuffle=shuffle, num_workers=args.num_workers,
+            pin_memory=device.type == "cuda", persistent_workers=args.num_workers > 0,
+            generator=torch.Generator().manual_seed(seed),
         )
 
-    train_loader = DataLoader(
-        train_set,
-        batch_size=batch_size,
-        shuffle=True,
-        num_workers=num_workers,
-        pin_memory=torch.cuda.is_available(),
-        persistent_workers=num_workers > 0,
-    )
-    test_loader = DataLoader(
-        test_set,
-        batch_size=batch_size,
-        shuffle=False,
-        num_workers=num_workers,
-        pin_memory=torch.cuda.is_available(),
-        persistent_workers=num_workers > 0,
-    )
-    return train_loader, test_loader, num_classes
+    return loader(train_set, shuffle=True), loader(val_set), loader(test_set)
 
 
 def cosine_lr(base_lr, epoch, epochs, warmup_epochs=0):
-    if warmup_epochs > 0 and epoch <= warmup_epochs:
+    # Use the start of the epoch. The schedule reaches zero *after* training.
+    if warmup_epochs and epoch <= warmup_epochs:
         return base_lr * epoch / warmup_epochs
-    progress = (epoch - warmup_epochs) / max(1, epochs - warmup_epochs)
+    progress = (epoch - 1 - warmup_epochs) / max(1, epochs - warmup_epochs)
     return 0.5 * base_lr * (1.0 + math.cos(math.pi * progress))
 
 
@@ -491,111 +480,74 @@ def current_lrs(optimizer, name):
     return f"muon={optimizer.lr:.6g}, adamw={optimizer.adamw.lr:.6g}"
 
 
-def optimizer_base_lr(name, args):
-    if name == "sgd":
-        return args.sgd_lr
-    if name == "adamw":
-        return args.adamw_lr
-    return args.muon_lr
+def batch_metrics(loss_sum, correct, total):
+    if total == 0:
+        raise RuntimeError("No usable examples; check data, batch limits and non-finite gradients")
+    loss = loss_sum.item() / total
+    if not math.isfinite(loss):
+        raise FloatingPointError("Non-finite average loss")
+    return loss, 100.0 * correct.item() / total
 
 
-def grads_are_finite(model):
-    for p in model.parameters():
-        if p.grad is not None and not torch.isfinite(p.grad).all():
-            return False
-    return True
-
-
-def train_one_epoch(
-    model,
-    loader,
-    criterion,
-    optimizer,
-    device,
-    limit_batches=None,
-    amp=False,
-    grad_clip=0.0,
-    fail_on_nan=False,
-):
+def train_one_epoch(model, loader, criterion, optimizer, device, limit_batches=None,
+                    amp=False, grad_clip=0.0, fail_on_nan=False, channels_last=False):
     model.train()
-    total_loss = 0.0
-    correct = 0
-    total = 0
-    num_batches = 0
-    skipped_batches = 0
-
-    for batch_idx, (inputs, targets) in enumerate(loader):
-        if limit_batches is not None and batch_idx >= limit_batches:
-            break
+    loss_sum = torch.zeros((), device=device)
+    correct = torch.zeros((), device=device, dtype=torch.long)
+    total = skipped = 0
+    for batch_idx, (inputs, targets) in enumerate(islice(loader, limit_batches)):
         inputs = inputs.to(device, non_blocking=True)
+        if channels_last:
+            inputs = inputs.contiguous(memory_format=torch.channels_last)
         targets = targets.to(device, non_blocking=True)
-
         optimizer.zero_grad()
         with autocast_context(device, amp):
             outputs = model(inputs)
             loss = criterion(outputs, targets)
-
-        if not torch.isfinite(loss):
-            skipped_batches += 1
-            if fail_on_nan:
-                raise FloatingPointError(f"Non-finite loss at batch {batch_idx}: {loss.item()}")
-            continue
-
         loss.backward()
+
+        # One host synchronization per batch, not one per trainable tensor.
         if grad_clip > 0:
-            grad_norm = nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip)
-            if not torch.isfinite(grad_norm):
-                skipped_batches += 1
-                if fail_on_nan:
-                    raise FloatingPointError(f"Non-finite grad norm at batch {batch_idx}: {grad_norm}")
-                optimizer.zero_grad()
-                continue
-        elif not grads_are_finite(model):
-            skipped_batches += 1
-            if fail_on_nan:
-                raise FloatingPointError(f"Non-finite gradients at batch {batch_idx}")
+            finite = torch.isfinite(nn.utils.clip_grad_norm_(model.parameters(), grad_clip))
+        else:
+            finite = torch.stack([
+                torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None
+            ]).all()
+        if not (torch.isfinite(loss.detach()) & finite):
+            skipped += 1
             optimizer.zero_grad()
+            if fail_on_nan:
+                raise FloatingPointError(f"Non-finite loss or gradients at batch {batch_idx}")
             continue
 
         optimizer.step()
-
-        total_loss += loss.item()
-        predicted = outputs.argmax(dim=1)
         total += targets.size(0)
-        correct += predicted.eq(targets).sum().item()
-        num_batches += 1
+        loss_sum += loss.detach() * targets.size(0)
+        correct += outputs.detach().argmax(dim=1).eq(targets).sum()
 
-    return (
-        total_loss / max(1, num_batches),
-        100.0 * correct / max(1, total),
-        skipped_batches,
-    )
+    avg_loss, acc = batch_metrics(loss_sum, correct, total)
+    return avg_loss, acc, skipped, total
 
 
-@torch.no_grad()
-def evaluate(model, loader, criterion, device, limit_batches=None, amp=False):
+@torch.inference_mode()
+def evaluate(model, loader, criterion, device, limit_batches=None, amp=False, channels_last=False):
     model.eval()
-    total_loss = 0.0
-    correct = 0
+    loss_sum = torch.zeros((), device=device)
+    correct = torch.zeros((), device=device, dtype=torch.long)
     total = 0
-    num_batches = 0
-
-    for batch_idx, (inputs, targets) in enumerate(loader):
-        if limit_batches is not None and batch_idx >= limit_batches:
-            break
+    for inputs, targets in islice(loader, limit_batches):
         inputs = inputs.to(device, non_blocking=True)
+        if channels_last:
+            inputs = inputs.contiguous(memory_format=torch.channels_last)
         targets = targets.to(device, non_blocking=True)
         with autocast_context(device, amp):
             outputs = model(inputs)
             loss = criterion(outputs, targets)
-
-        total_loss += loss.item()
-        predicted = outputs.argmax(dim=1)
         total += targets.size(0)
-        correct += predicted.eq(targets).sum().item()
-        num_batches += 1
-
-    return total_loss / max(1, num_batches), 100.0 * correct / max(1, total)
+        loss_sum += loss * targets.size(0)
+        correct += outputs.argmax(dim=1).eq(targets).sum()
+    avg_loss, acc = batch_metrics(loss_sum, correct, total)
+    return avg_loss, acc, total
 
 
 def cuda_memory_mb(device):
@@ -613,154 +565,102 @@ class RunResult:
     epoch: int
     train_loss: float
     train_acc: float
-    test_loss: float
-    test_acc: float
+    val_loss: float
+    val_acc: float
     epoch_time: float
     elapsed_time: float
     peak_memory_mb: float
     lr: str
     skipped_batches: int
+    train_samples: int
+    val_samples: int
+    train_seconds: float
+    test_loss: Optional[float] = None
+    test_acc: Optional[float] = None
+    test_samples: Optional[int] = None
 
 
-def run_warmup(model, train_loader, criterion, optimizer, device, args):
-    if device.type != "cuda" or args.cuda_warmup_batches <= 0:
-        return
-    train_one_epoch(
-        model,
-        train_loader,
-        criterion,
-        optimizer,
-        device,
-        limit_batches=args.cuda_warmup_batches,
-        amp=args.amp,
-        grad_clip=args.grad_clip,
-        fail_on_nan=args.fail_on_nan,
-    )
-    sync_device(device)
-
-
-def run_one_experiment(seed, dataset, optimizer_name, base_state, args, device, output_dir):
-    train_loader, test_loader, num_classes = load_data(
-        dataset=dataset,
-        batch_size=args.batch_size,
-        data_dir=args.data_dir,
-        num_workers=args.num_workers,
-        fake_data=args.fake_data,
-        aug=args.aug,
-    )
-    model = CIFARResNet(
-        num_classes=num_classes,
-        width=args.width,
-        blocks=tuple(args.blocks),
-        dropout=args.dropout,
-    ).to(device)
-    model.load_state_dict(copy.deepcopy(base_state[num_classes]))
-
+def run_one_experiment(seed, dataset, optimizer_name, data, args, device, output_dir):
+    train_loader, val_loader, test_loader = make_loaders(data, args, seed, device)
+    set_seed(seed)
+    model = CIFARResNet(num_classes=data[-1], width=args.width, blocks=tuple(args.blocks),
+                        dropout=args.dropout).to(device)
+    if args.channels_last:
+        model.to(memory_format=torch.channels_last)
     criterion = nn.CrossEntropyLoss(label_smoothing=args.label_smoothing)
-    optimizer = build_optimizer(optimizer_name, model, args)
-
-    run_warmup(model, train_loader, criterion, optimizer, device, args)
-    model.load_state_dict(copy.deepcopy(base_state[num_classes]))
+    eval_criterion = nn.CrossEntropyLoss()
+    shared = dict(device=device, amp=args.amp, channels_last=args.channels_last)
+    train_opts = dict(**shared, grad_clip=args.grad_clip, fail_on_nan=args.fail_on_nan)
+    if device.type == "cuda" and args.cuda_warmup_batches:
+        # Warm up a separate model, without consuming the training sampler or its workers.
+        warm = copy.deepcopy(model)
+        inputs = torch.randn(args.batch_size, 3, 32, 32, device=device)
+        labels = torch.randint(data[-1], (args.batch_size,), device=device)
+        train_one_epoch(warm, [(inputs, labels)] * args.cuda_warmup_batches, criterion,
+                        build_optimizer(optimizer_name, warm, args), **train_opts)
+        del warm, inputs, labels
+    set_seed(seed)
     optimizer = build_optimizer(optimizer_name, model, args)
     sync_device(device)
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
 
     rows = []
-    best_acc = -1.0
-    best_epoch = 0
-    start = time.time()
-    best_ckpt_path = output_dir / f"seed{seed}_{dataset}_{optimizer_name}_best.pt"
-
+    prefix = output_dir / f"seed{seed}_{dataset}_{optimizer_name}"
+    start = time.perf_counter()
+    best = None
     for epoch in range(1, args.epochs + 1):
         reset_optimizer_lr(optimizer, optimizer_name, args)
         if args.cosine_lr:
-            base_lr = optimizer_base_lr(optimizer_name, args)
-            lr = cosine_lr(base_lr, epoch, args.epochs, warmup_epochs=args.warmup_epochs)
-            set_optimizer_lr(optimizer, optimizer_name, lr / base_lr)
+            scale = cosine_lr(1.0, epoch, args.epochs, args.warmup_epochs)
+            set_optimizer_lr(optimizer, optimizer_name, scale)
 
-        sync_device(device)
-        epoch_start = time.time()
-        train_loss, train_acc, skipped = train_one_epoch(
-            model,
-            train_loader,
-            criterion,
-            optimizer,
-            device,
-            limit_batches=args.limit_train_batches,
-            amp=args.amp,
-            grad_clip=args.grad_clip,
-            fail_on_nan=args.fail_on_nan,
+        epoch_start = time.perf_counter()
+        train_loss, train_acc, skipped, n_train = train_one_epoch(
+            model, train_loader, criterion, optimizer,
+            limit_batches=args.limit_train_batches, **train_opts,
         )
-        test_loss, test_acc = evaluate(
-            model,
-            test_loader,
-            criterion,
-            device,
-            limit_batches=args.limit_test_batches,
-            amp=args.amp,
+        train_seconds = time.perf_counter() - epoch_start
+        val_loss, val_acc, n_val = evaluate(
+            model, val_loader, eval_criterion, limit_batches=args.limit_val_batches, **shared,
         )
-        sync_device(device)
-        epoch_time = time.time() - epoch_start
-        elapsed_time = time.time() - start
-        peak_memory = cuda_memory_mb(device)
-
-        if test_acc > best_acc:
-            best_acc = test_acc
-            best_epoch = epoch
-            if not args.no_save_model:
-                torch.save(
-                    {
-                        "seed": seed,
-                        "dataset": dataset,
-                        "optimizer": optimizer_name,
-                        "epoch": epoch,
-                        "test_acc": test_acc,
-                        "model_state": model.state_dict(),
-                    },
-                    best_ckpt_path,
-                )
-
+        end = time.perf_counter()
         row = RunResult(
-            seed=seed,
-            dataset=dataset,
-            optimizer=optimizer_name,
-            epoch=epoch,
-            train_loss=train_loss,
-            train_acc=train_acc,
-            test_loss=test_loss,
-            test_acc=test_acc,
-            epoch_time=epoch_time,
-            elapsed_time=elapsed_time,
-            peak_memory_mb=peak_memory,
-            lr=current_lrs(optimizer, optimizer_name),
-            skipped_batches=skipped,
+            seed=seed, dataset=dataset, optimizer=optimizer_name, epoch=epoch,
+            train_loss=train_loss, train_acc=train_acc, val_loss=val_loss, val_acc=val_acc,
+            epoch_time=end - epoch_start, elapsed_time=end - start,
+            peak_memory_mb=cuda_memory_mb(device), lr=current_lrs(optimizer, optimizer_name),
+            skipped_batches=skipped, train_samples=n_train, val_samples=n_val,
+            train_seconds=train_seconds,
         )
         rows.append(row)
-
+        if best is None or val_acc > best.val_acc:
+            best = row
+            # A CPU snapshot also works when --no-save-model is used.
+            best_state = {k: v.detach().to("cpu", copy=True) for k, v in model.state_dict().items()}
+            if not args.no_save_model:
+                torch.save(dict(seed=seed, dataset=dataset, optimizer=optimizer_name,
+                                epoch=epoch, val_acc=val_acc, model_state=best_state),
+                           f"{prefix}_best.pt")
         print(
-            f"seed {seed:<5d} | {dataset:8s} | {optimizer_name:10s} | epoch {epoch:03d}/{args.epochs:03d} | "
-            f"train loss {train_loss:.4f} | train acc {train_acc:6.2f}% | "
-            f"test loss {test_loss:.4f} | test acc {test_acc:6.2f}% | "
-            f"{epoch_time:6.1f}s | peak {peak_memory:7.1f} MB | skipped {skipped:2d} | "
-            f"lr {row.lr}"
+            f"seed {seed} | {dataset} | {optimizer_name} | epoch {epoch}/{args.epochs} | "
+            f"train loss {train_loss:.4f} | train acc {train_acc:.2f}% | "
+            f"val loss {val_loss:.4f} | val acc {val_acc:.2f}% | "
+            f"{row.epoch_time:.1f}s | {n_train / train_seconds:.0f} train images/s | "
+            f"peak {row.peak_memory_mb:.1f} MB | skipped {skipped} | lr {row.lr}"
         )
 
-    last_ckpt_path = output_dir / f"seed{seed}_{dataset}_{optimizer_name}_last.pt"
     if not args.no_save_model:
-        torch.save(
-            {
-                "seed": seed,
-                "dataset": dataset,
-                "optimizer": optimizer_name,
-                "epoch": args.epochs,
-                "best_epoch": best_epoch,
-                "best_test_acc": best_acc,
-                "model_state": model.state_dict(),
-            },
-            last_ckpt_path,
-        )
-    print(f"seed {seed} / {dataset} / {optimizer_name}: best test acc = {best_acc:.2f}% at epoch {best_epoch}")
+        torch.save(dict(seed=seed, dataset=dataset, optimizer=optimizer_name,
+                        epoch=args.epochs, best_epoch=best.epoch, best_val_acc=best.val_acc,
+                        model_state=model.state_dict()), f"{prefix}_last.pt")
+
+    model.load_state_dict(best_state)
+    best.test_loss, best.test_acc, best.test_samples = evaluate(
+        model, test_loader, eval_criterion, limit_batches=args.limit_test_batches, **shared,
+    )
+    print(f"seed {seed} / {dataset} / {optimizer_name}: selected epoch {best.epoch}, "
+          f"val {best.val_acc:.2f}%, test {best.test_acc:.2f}% ({best.test_samples} samples)")
     return rows
 
 
@@ -782,7 +682,7 @@ def summarize_rows(rows):
         grouped.setdefault((row.seed, row.dataset, row.optimizer), []).append(row)
     for (seed, dataset, optimizer), opt_rows in grouped.items():
         opt_rows = sorted(opt_rows, key=lambda r: r.epoch)
-        best = max(opt_rows, key=lambda r: r.test_acc)
+        best = max(opt_rows, key=lambda r: r.val_acc)
         final = opt_rows[-1]
         first_loss = opt_rows[0].train_loss
         final_loss = final.train_loss
@@ -792,8 +692,14 @@ def summarize_rows(rows):
                 "dataset": dataset,
                 "optimizer": optimizer,
                 "best_epoch": best.epoch,
-                "best_test_acc": best.test_acc,
-                "final_test_acc": final.test_acc,
+                "best_val_acc": best.val_acc,
+                "final_val_acc": final.val_acc,
+                "test_acc": best.test_acc,
+                "test_loss": best.test_loss,
+                "test_samples": best.test_samples,
+                "train_images_per_second": sum(r.train_samples for r in opt_rows) / sum(
+                    r.train_seconds for r in opt_rows
+                ),
                 "final_train_loss": final.train_loss,
                 "train_loss_drop": first_loss - final_loss,
                 "total_time": final.elapsed_time,
@@ -823,8 +729,11 @@ def save_summary_mean_std(rows, output_dir):
     if not summary:
         return
     metric_names = [
-        "best_test_acc",
-        "final_test_acc",
+        "best_val_acc",
+        "final_val_acc",
+        "test_acc",
+        "test_loss",
+        "train_images_per_second",
         "final_train_loss",
         "train_loss_drop",
         "total_time",
@@ -860,6 +769,7 @@ def save_summary_mean_std(rows, output_dir):
 
 
 def plot_results(rows, output_dir):
+    import matplotlib.pyplot as plt
     if not rows:
         return
     grouped = {}
@@ -879,34 +789,34 @@ def plot_results(rows, output_dir):
                 by_epoch.setdefault(row.epoch, []).append(row)
             epochs = sorted(by_epoch)
             train_loss_mean = [np.mean([r.train_loss for r in by_epoch[e]]) for e in epochs]
-            test_loss_mean = [np.mean([r.test_loss for r in by_epoch[e]]) for e in epochs]
+            val_loss_mean = [np.mean([r.val_loss for r in by_epoch[e]]) for e in epochs]
             train_acc_mean = [np.mean([r.train_acc for r in by_epoch[e]]) for e in epochs]
-            test_acc_mean = [np.mean([r.test_acc for r in by_epoch[e]]) for e in epochs]
+            val_acc_mean = [np.mean([r.val_acc for r in by_epoch[e]]) for e in epochs]
             epoch_time_mean = [np.mean([r.epoch_time for r in by_epoch[e]]) for e in epochs]
             memory_mean = [np.mean([r.peak_memory_mb for r in by_epoch[e]]) for e in epochs]
 
             axes[0].plot(epochs, train_loss_mean, marker="o", label=optimizer_name)
-            axes[1].plot(epochs, test_loss_mean, marker="o", label=optimizer_name)
+            axes[1].plot(epochs, val_loss_mean, marker="o", label=optimizer_name)
             axes[2].plot(epochs, train_acc_mean, marker="o", linestyle="--", label=f"{optimizer_name} train")
-            axes[2].plot(epochs, test_acc_mean, marker="o", label=f"{optimizer_name} test")
+            axes[2].plot(epochs, val_acc_mean, marker="o", label=f"{optimizer_name} validation")
             axes[3].plot(epochs, epoch_time_mean, marker="o", label=optimizer_name)
             axes[4].plot(epochs, memory_mean, marker="o", label=optimizer_name)
 
             seed_bests = []
             for seed in sorted({r.seed for r in opt_rows}):
                 seed_rows = [r for r in opt_rows if r.seed == seed]
-                seed_bests.append(max(r.test_acc for r in seed_rows))
+                seed_bests.append(next(r.test_acc for r in seed_rows if r.test_acc is not None))
             best_labels.append(optimizer_name)
             best_values.append(float(np.mean(seed_bests)))
             best_errors.append(float(np.std(seed_bests, ddof=1)) if len(seed_bests) > 1 else 0.0)
 
         titles = [
             f"{dataset.upper()} Train Loss",
-            f"{dataset.upper()} Test Loss",
+            f"{dataset.upper()} Validation Loss",
             f"{dataset.upper()} Accuracy",
             "Epoch Time",
             "Peak CUDA Memory",
-            "Best Test Accuracy",
+            "Test Accuracy at Selected Epoch",
         ]
         ylabels = ["Loss", "Loss", "Accuracy (%)", "Seconds", "MB", "Accuracy (%)"]
         for ax, title, ylabel in zip(axes, titles, ylabels):
@@ -915,6 +825,7 @@ def plot_results(rows, output_dir):
             ax.set_ylabel(ylabel)
             ax.grid(True, alpha=0.3)
 
+        axes[5].set_xlabel("Optimizer")
         axes[5].bar(
             best_labels,
             best_values,
@@ -962,7 +873,7 @@ def parse_args():
     parser.add_argument("--datasets", nargs="+", default=["cifar10", "cifar100"], choices=["cifar10", "cifar100"])
     parser.add_argument("--optimizers", nargs="+", default=["sgd", "adamw", "muon_adamw"], choices=["sgd", "adamw", "muon_adamw"])
     parser.add_argument("--data-dir", default="./data")
-    parser.add_argument("--output-dir", default="./outputs")
+    parser.add_argument("--output-dir", default="./runs/compare")
     parser.add_argument("--epochs", type=int, default=5)
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--num-workers", type=int, default=2)
@@ -972,13 +883,18 @@ def parse_args():
     parser.add_argument("--fake-data", action="store_true", help="Use FakeData for quick code-path tests")
     parser.add_argument("--limit-train-batches", type=int, default=None)
     parser.add_argument("--limit-test-batches", type=int, default=None)
+    parser.add_argument("--limit-val-batches", type=int, default=None)
+    parser.add_argument("--val-fraction", type=float, default=0.10)
+    parser.add_argument("--channels-last", action="store_true", help="Use NHWC storage for the model and batches")
+    parser.add_argument("--deterministic", action="store_true", help="Require deterministic PyTorch algorithms")
+    parser.add_argument("--no-plot", action="store_true", help="Write CSV without requiring matplotlib")
     parser.add_argument("--no-save-model", action="store_true")
 
     parser.add_argument("--width", type=int, default=64)
     parser.add_argument("--blocks", nargs=4, type=int, default=[3, 3, 3, 3])
     parser.add_argument("--dropout", type=float, default=0.05)
     parser.add_argument("--label-smoothing", type=float, default=0.0)
-    parser.add_argument("--aug", default="auto", choices=["auto", "simple", "strong"], help="auto uses simple augmentation for fake data and strong augmentation for real data")
+    parser.add_argument("--aug", default="auto", choices=["auto", "simple", "basic", "strong"], help="auto uses simple augmentation for fake data and strong augmentation for real data")
     parser.add_argument("--amp", action="store_true", help="Use CUDA bfloat16 autocast to reduce memory and speed up training")
     parser.add_argument("--cuda-warmup-batches", type=int, default=1, help="Warm up CUDA before measured training for fairer timing")
     parser.add_argument("--grad-clip", type=float, default=0.0, help="Clip gradient norm when > 0")
@@ -997,7 +913,20 @@ def parse_args():
     parser.add_argument("--muon-ns-steps", type=int, default=5)
     parser.add_argument("--cosine-lr", action="store_true")
     parser.add_argument("--warmup-epochs", type=int, default=0)
-    return parser.parse_args()
+    args = parser.parse_args()
+    for name in ("epochs", "batch_size", "width", "limit_train_batches", "limit_val_batches",
+                 "limit_test_batches", "muon_ns_steps"):
+        value = getattr(args, name)
+        if value is not None and value < 1:
+            parser.error(f"{name} must be positive")
+    if not 0 <= args.warmup_epochs <= args.epochs or args.cuda_warmup_batches < 0:
+        parser.error("invalid warmup settings")
+    if min(args.blocks) < 1 or args.num_workers < 0 or not 0 < args.val_fraction < 1:
+        parser.error("invalid model depth, worker count or validation fraction")
+    for values in (args.datasets, args.optimizers, args.seeds or [args.seed]):
+        if len(set(values)) != len(values):
+            parser.error("duplicate datasets, optimizers and seeds are not allowed")
+    return args
 
 def choose_device(name):
     if name == "auto":
@@ -1022,7 +951,13 @@ def main():
 
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    if args.deterministic:
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    torch.use_deterministic_algorithms(args.deterministic)
+    torch.backends.cudnn.benchmark = not args.deterministic
     device = choose_device(args.device)
+    if args.amp and (device.type != "cuda" or not torch.cuda.is_bf16_supported()):
+        raise RuntimeError("--amp requires CUDA with bfloat16 support; omit for FP32")
 
     print("=" * 80)
     print("CIFAR-10 / CIFAR-100 optimizer comparison")
@@ -1047,38 +982,20 @@ def main():
     save_config(args, device, output_dir, param_counts)
 
     all_rows = []
-    for seed in args.seeds:
-        print("-" * 80)
-        print(f"Starting seed {seed}")
-        base_state = {}
-        for num_classes in sorted({10 if d == "cifar10" else 100 for d in args.datasets}):
-            set_seed(seed)
-            model = CIFARResNet(
-                num_classes=num_classes,
-                width=args.width,
-                blocks=tuple(args.blocks),
-                dropout=args.dropout,
-            )
-            base_state[num_classes] = copy.deepcopy(model.state_dict())
-
-        for dataset in args.datasets:
+    for dataset in args.datasets:
+        data = load_data(dataset, args.data_dir, args.fake_data, args.aug)
+        for seed in args.seeds:
             for optimizer_name in args.optimizers:
-                set_seed(seed)
-                rows = run_one_experiment(
-                    seed=seed,
-                    dataset=dataset,
-                    optimizer_name=optimizer_name,
-                    base_state=base_state,
-                    args=args,
-                    device=device,
-                    output_dir=output_dir,
-                )
+                rows = run_one_experiment(seed, dataset, optimizer_name, data, args, device, output_dir)
                 all_rows.extend(rows)
+                # Preserve completed runs if a later optimizer fails.
+                save_csv(all_rows, output_dir)
+                save_summary(all_rows, output_dir)
+                save_summary_mean_std(all_rows, output_dir)
+        del data
 
-    save_csv(all_rows, output_dir)
-    save_summary(all_rows, output_dir)
-    save_summary_mean_std(all_rows, output_dir)
-    plot_results(all_rows, output_dir)
+    if not args.no_plot:
+        plot_results(all_rows, output_dir)
     print("Done.")
 
 

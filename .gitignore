@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+.matplotlib_cache/
+.cache/
+data/
+runs/
+*.pt
+*.pth
+.venv/
