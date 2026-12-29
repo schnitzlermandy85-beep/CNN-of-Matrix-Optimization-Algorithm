@@ -580,6 +580,47 @@ class RunResult:
     test_samples: Optional[int] = None
 
 
+def batch_shapes(num_samples, batch_size, limit_batches=None):
+    """Distinct batch sizes reached by an epoch with drop_last=False."""
+    full, tail = divmod(num_samples, batch_size)
+    shapes = []
+    if full and (limit_batches is None or limit_batches > 0):
+        shapes.append(batch_size)
+    if tail and (limit_batches is None or limit_batches > full):
+        shapes.append(tail)
+    return shapes
+
+
+def warmup_model(model, optimizer_name, num_classes, train_size, val_size, args,
+                 criterion, eval_criterion, train_opts, shared):
+    """Exercise a throwaway copy using only synthetic examples and split sizes."""
+    repeats = args.cuda_warmup_batches
+    if not repeats:
+        return
+    device = shared["device"]
+    warm = copy.deepcopy(model)
+
+    def sample(size):
+        inputs = torch.randn(size, 3, 32, 32, device=device)
+        labels = torch.randint(num_classes, (size,), device=device)
+        return inputs, labels
+
+    if not args.warmup_all_shapes:
+        # Preserve the original timing protocol, including reuse of one full batch.
+        train_one_epoch(warm, [sample(args.batch_size)] * repeats, criterion,
+                        build_optimizer(optimizer_name, warm, args), **train_opts)
+        return
+
+    def synthetic_batches(num_samples, limit):
+        for size in batch_shapes(num_samples, args.batch_size, limit):
+            for _ in range(repeats):
+                yield sample(size)
+
+    train_one_epoch(warm, synthetic_batches(train_size, args.limit_train_batches),
+                    criterion, build_optimizer(optimizer_name, warm, args), **train_opts)
+    evaluate(warm, synthetic_batches(val_size, args.limit_val_batches), eval_criterion, **shared)
+
+
 def run_one_experiment(seed, dataset, optimizer_name, data, args, device, output_dir):
     train_loader, val_loader, test_loader = make_loaders(data, args, seed, device)
     set_seed(seed)
@@ -592,13 +633,8 @@ def run_one_experiment(seed, dataset, optimizer_name, data, args, device, output
     shared = dict(device=device, amp=args.amp, channels_last=args.channels_last)
     train_opts = dict(**shared, grad_clip=args.grad_clip, fail_on_nan=args.fail_on_nan)
     if device.type == "cuda" and args.cuda_warmup_batches:
-        # Warm up a separate model, without consuming the training sampler or its workers.
-        warm = copy.deepcopy(model)
-        inputs = torch.randn(args.batch_size, 3, 32, 32, device=device)
-        labels = torch.randint(data[-1], (args.batch_size,), device=device)
-        train_one_epoch(warm, [(inputs, labels)] * args.cuda_warmup_batches, criterion,
-                        build_optimizer(optimizer_name, warm, args), **train_opts)
-        del warm, inputs, labels
+        warmup_model(model, optimizer_name, data[-1], len(train_loader.dataset),
+                     len(val_loader.dataset), args, criterion, eval_criterion, train_opts, shared)
     set_seed(seed)
     optimizer = build_optimizer(optimizer_name, model, args)
     sync_device(device)
@@ -897,6 +933,8 @@ def parse_args():
     parser.add_argument("--aug", default="auto", choices=["auto", "simple", "basic", "strong"], help="auto uses simple augmentation for fake data and strong augmentation for real data")
     parser.add_argument("--amp", action="store_true", help="Use CUDA bfloat16 autocast to reduce memory and speed up training")
     parser.add_argument("--cuda-warmup-batches", type=int, default=1, help="Warm up CUDA before measured training for fairer timing")
+    parser.add_argument("--warmup-all-shapes", action="store_true",
+                        help="Warm up each used train and validation batch size, including tails")
     parser.add_argument("--grad-clip", type=float, default=0.0, help="Clip gradient norm when > 0")
     parser.add_argument("--fail-on-nan", action="store_true", help="Raise immediately if loss or gradients become non-finite")
 

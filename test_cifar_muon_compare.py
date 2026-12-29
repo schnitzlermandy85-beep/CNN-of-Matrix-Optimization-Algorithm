@@ -66,6 +66,68 @@ class OptimizerTests(unittest.TestCase):
         self.assertAlmostEqual(opt.adamw.lr, 0.001 * rates[-1])
 
 
+class WarmupTests(unittest.TestCase):
+    def test_distinct_batch_sizes_respect_limits(self):
+        cases = [
+            (45000, 256, None, [256, 200]),
+            (5000, 256, None, [256, 136]),
+            (17, 8, 2, [8]),
+            (17, 8, 3, [8, 1]),
+            (16, 8, None, [8]),
+            (7, 8, None, [7]),
+            (1, 8, 1, [1]),
+            (0, 8, None, []),
+        ]
+        for n, size, limit, expected in cases:
+            with self.subTest(n=n, size=size, limit=limit):
+                self.assertEqual(lab.batch_shapes(n, size, limit), expected)
+
+    def collect_warmup(self, args):
+        model = nn.Linear(3, 10)
+        phases = {}
+
+        def collect(phase):
+            def call(warm, batches, *unused, **kwargs):
+                self.assertIsNot(warm, model)
+                phases[phase] = list(batches)
+            return call
+
+        # Warmup receives counts only. Fail if it constructs or touches a loader.
+        with patch.object(lab, "train_one_epoch", collect("train")), \
+                patch.object(lab, "evaluate", collect("val")), \
+                patch.object(lab.DataLoader, "__iter__", side_effect=AssertionError):
+            lab.warmup_model(model, "sgd", 10, 17, 10, args, nn.CrossEntropyLoss(),
+                             nn.CrossEntropyLoss(), {"device": CPU}, {"device": CPU})
+        return phases
+
+    def test_all_shapes_have_independent_synthetic_data(self):
+        phases = self.collect_warmup(cpu_args("--warmup-all-shapes", "--batch-size", "8",
+                                             "--cuda-warmup-batches", "2"))
+        self.assertEqual([len(x) for x, _ in phases["train"]], [8, 8, 1, 1])
+        self.assertEqual([len(x) for x, _ in phases["val"]], [8, 8, 2, 2])
+        batches = phases["train"] + phases["val"]
+        for x, y in batches:
+            self.assertEqual(x.shape, (len(y), 3, 32, 32))
+            self.assertTrue(((y >= 0) & (y < 10)).all())
+        self.assertEqual(len({x.data_ptr() for x, _ in batches}), len(batches))
+        self.assertEqual(len({y.data_ptr() for _, y in batches}), len(batches))
+
+    def test_train_and_val_limits_are_independent(self):
+        phases = self.collect_warmup(cpu_args("--warmup-all-shapes", "--batch-size", "8",
+                                             "--limit-val-batches", "1"))
+        self.assertEqual([len(x) for x, _ in phases["train"]], [8, 1])
+        self.assertEqual([len(x) for x, _ in phases["val"]], [8])
+
+    def test_default_protocol_and_disabled_warmup(self):
+        phases = self.collect_warmup(cpu_args("--batch-size", "8", "--cuda-warmup-batches", "2"))
+        self.assertNotIn("val", phases)
+        self.assertEqual([len(x) for x, _ in phases["train"]], [8, 8])
+        self.assertIs(phases["train"][0], phases["train"][1])
+        self.assertEqual(self.collect_warmup(
+            cpu_args("--warmup-all-shapes", "--cuda-warmup-batches", "0")
+        ), {})
+
+
 class ProtocolTests(unittest.TestCase):
     def test_splits_and_batch_order_are_repeatable(self):
         data = lab.load_data("cifar10", ".", fake_data=True, aug="basic")
