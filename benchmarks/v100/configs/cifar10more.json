@@ -1,0 +1,72 @@
+{
+  "args": {
+    "datasets": [
+      "cifar10"
+    ],
+    "optimizers": [
+      "sgd",
+      "adamw",
+      "muon_adamw"
+    ],
+    "data_dir": "../data",
+    "output_dir": "runs/cifar10more",
+    "epochs": 12,
+    "batch_size": 256,
+    "num_workers": 4,
+    "seed": 43,
+    "seeds": [
+      43,
+      44
+    ],
+    "device": "cuda",
+    "fake_data": false,
+    "limit_train_batches": null,
+    "limit_test_batches": null,
+    "limit_val_batches": null,
+    "val_fraction": 0.1,
+    "channels_last": false,
+    "deterministic": false,
+    "no_plot": true,
+    "no_save_model": false,
+    "width": 32,
+    "blocks": [
+      1,
+      1,
+      1,
+      1
+    ],
+    "dropout": 0.05,
+    "label_smoothing": 0.0,
+    "aug": "basic",
+    "amp": false,
+    "cuda_warmup_batches": 1,
+    "grad_clip": 1.0,
+    "fail_on_nan": true,
+    "weight_decay": 0.0005,
+    "sgd_lr": 0.05,
+    "sgd_momentum": 0.9,
+    "adamw_lr": 0.001,
+    "adamw_beta1": 0.9,
+    "adamw_beta2": 0.999,
+    "adamw_eps": 1e-08,
+    "muon_lr": 0.01,
+    "muon_adamw_lr": 0.001,
+    "muon_momentum": 0.95,
+    "muon_ns_steps": 5,
+    "cosine_lr": true,
+    "warmup_epochs": 0
+  },
+  "device": "cuda",
+  "cuda_available": true,
+  "cuda_device_name": "Tesla V100-PCIE-32GB",
+  "python_version": "3.10.16",
+  "torch_version": "2.6.0+cu124",
+  "torchvision_version": "0.21.0+cu124",
+  "param_counts": {
+    "10": 1228970
+  },
+  "notes": {
+    "optimizer_implementation": "manual parameter updates, no torch.optim",
+    "muon_param_rule": "param.ndim >= 2 uses Muon; vector/scalar params use AdamW"
+  }
+}

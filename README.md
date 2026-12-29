@@ -4,6 +4,42 @@
 
 [评估协议](#评估协议) · [服务器训练](#服务器训练) · [结果文件](#结果文件) · [离线回归测试](test_cifar_muon_compare.py)
 
+## V100 三种子实测
+
+每组实验训练 12 轮，固定批大小为 256，使用 32 通道起始宽度、每阶段一个残差块的模型。以下是 seed 42、43、44 的测试准确率均值和样本标准差，吞吐为各次训练吞吐的算术平均值。
+
+| 数据集 | 优化器 | 测试准确率（%） | 训练吞吐（张/秒） |
+| --- | --- | ---: | ---: |
+| CIFAR-10 | SGD | 82.75 ± 0.36 | 13,328 |
+| CIFAR-10 | AdamW | 83.99 ± 0.35 | 12,907 |
+| CIFAR-10 | Muon-AdamW | **87.64 ± 0.26** | 10,214 |
+| CIFAR-100 | SGD | 47.27 ± 0.10 | 11,917 |
+| CIFAR-100 | AdamW | 50.14 ± 1.30 | 11,916 |
+| CIFAR-100 | Muon-AdamW | **61.57 ± 0.56** | 9,776 |
+
+在这组固定预算下，Muon-AdamW 在两个数据集的每个 seed 上都取得了最高测试准确率。相较 AdamW，它在 CIFAR-10 和 CIFAR-100 上分别高 **3.65** 和 **11.43** 个百分点，训练吞吐分别低约 **20.9%** 和 **18.0%**。这比较的是相同训练轮数下的效果，按相同训练时间比较可能得到不同结果。
+
+18 组实验共 216 轮，均未跳过批次。每组都按验证集选出一个模型，再评估 10,000 张官方测试图像。服务器已验证全部 36 份最佳和末轮权重可加载并执行前向推理。仓库仅收录配置、图表和数值记录。
+
+![两种数据集的逐轮验证准确率和各 seed 测试分数](benchmarks/v100/comparison.png)
+
+[逐轮数据](benchmarks/v100/metrics.csv) · [各次实验结果](benchmarks/v100/summary.csv) · [均值与标准差](benchmarks/v100/summary_mean_std.csv) · [运行配置](benchmarks/v100/configs) · [绘图脚本](benchmarks/plot.py)
+
+**解读限制**　实验固定优化器运行顺序，且只预热完整训练批次。首轮尾批和验证推理可能触发 cuDNN 算法选择，使每个进程中最先运行的 SGD 显存峰值偏高。例如 CIFAR-10 的 SGD 在两个独立进程的首组实验中均达到 1,534 MiB，同进程后续 seed 为 460 MiB。本次数据不支持对显存优势下结论。训练吞吐也受同机负载影响。
+
+### 复现实测配置
+
+服务器使用 Tesla V100-PCIE-32GB、Python 3.10.16、PyTorch 2.6.0+cu124、torchvision 0.21.0+cu124。全部使用 FP32，开启 cuDNN 自动调优。下列命令合并了分批运行的 18 组配置。原始进程划分保存在运行配置目录中，重新运行可能出现数值和耗时差异。
+
+```bash
+python -u cifar_muon_compare.py --device cuda --datasets cifar10 cifar100 \
+  --optimizers sgd adamw muon_adamw --seeds 42 43 44 --epochs 12 \
+  --batch-size 256 --width 32 --blocks 1 1 1 1 --num-workers 4 \
+  --aug basic --cosine-lr --grad-clip 1 --fail-on-nan \
+  --data-dir ./data --output-dir runs/v100 --no-plot
+python benchmarks/plot.py runs/v100/metrics.csv --output runs/v100/comparison.png
+```
+
 ## 评估协议
 
 - 默认将 CIFAR-10 或 CIFAR-100 的 50,000 张官方训练图像随机划为 45,000 张训练图像和 5,000 张验证图像。用 `--val-fraction` 调整比例。验证和测试只做张量转换和归一化。
